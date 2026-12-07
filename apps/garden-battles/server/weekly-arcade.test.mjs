@@ -11,10 +11,48 @@ test('exclusive week end, inclusive start, no pretracking results',()=>{const w=
 test('dedup repeated saved endings but retain improved continuation scores',()=>{const w=ledger();recordResult(w,result());recordResult(w,result({completedAt:cut-500}));recordResult(w,result({score:200}));assert.equal(Object.keys(w.records).length,2);});
 test('battle dedup ignores repeated finish events; win rate uses all completed matches',()=>{const w=ledger();const ev=(battle,winner)=>({contents:{type:{repr:'::RankedBotBattleV2Update'},json:{battle_id:battle,player1:'0x1',player2:'0x2',winner:{vec:[winner]},last_move_ms:cut-1000}}});for(const e of [ev('0x10','0x1'),ev('0x10','0x1'),ev('0x11','0x2')])recordResult(w,battleResult(e));assert.match(buildWeekly(w,weeklyPeriod(cut)).text,/1 wins \/ 2 matches \(50%\)/);});
 test('PvP results count both players, unfinished matches excluded',()=>{assert.equal(battleResult({contents:{json:{winner:{vec:[]}}}}),null);const w=ledger();recordResult(w,battleResult({contents:{type:{repr:'::BattleUpdate'},json:{battle_id:'0x10',player1:'0x1',player2:'0x2',winner:'0x2',is_bot_battle:false,last_move_ms:cut-1000}}}));const t=buildWeekly(w,weeklyPeriod(cut)).text;assert.match(t,/1 completed matches · 2 players/);assert.match(t,/100%/);});
-test('source failure is explicitly marked incomplete',async()=>{const w=ledger();await collectWeekly({weekly:w,save:()=>{},query,streams:[],fetchFn:async()=>({ok:false,status:503}),now:cut});assert.match(buildWeekly(w,weeklyPeriod(cut)).text,/incomplete coverage/);});
+test('complete but empty week publishes a game spotlight once',async()=>{
+ const state={weeklyArcade:{...ledger(),startedAt:cut-10*86400000,activationSent:true}};
+ const sent=[],opts={state,save:()=>{},send:async m=>sent.push(m),query,streams:[],fetchFn};
+ await pollWeekly({...opts,now:cut});
+ await pollWeekly({...opts,now:cut+1000,state:JSON.parse(JSON.stringify(state))});
+ assert.equal(sent.length,1);
+ assert.match(sent[0].text,/THIS WEEK IN TREE ARCADE[\s\S]*Featured game:/);
+ assert.doesNotMatch(sent[0].text,/No recorded|standings|0 completed/i);
+ assert.equal(state.weeklyArcade.reports['2026-11-08'].variant,'spotlight');
+ assert.equal('variant' in sent[0],false);
+});
+test('empty week with failed feeds also sends only the spotlight',()=>{
+ const w={...ledger(),startedAt:cut-10*86400000,health:{force:{error:true,lastFailureAt:cut-2000}}};
+ const out=buildWeekly(w,weeklyPeriod(cut));
+ assert.equal(out.variant,'spotlight');
+ assert.deepEqual(out.incomplete,['force','canopy']);
+ assert.doesNotMatch(out.text,/No recorded|0 completions|WEEKLY ROUNDUP/i);
+});
+test('recovered feeds retain their outage history and partial results do not assert zeroes',async()=>{
+ const w={...ledger(),startedAt:cut-10*86400000};recordResult(w,result());
+ await collectWeekly({weekly:w,save:()=>{},query,streams:[],fetchFn:async()=>({ok:false,status:503}),now:cut-1800000});
+ await collectWeekly({weekly:w,save:()=>{},query,streams:[],fetchFn,now:cut});
+ assert.equal(w.health.force.error,false);
+ assert.equal(w.health.force.lastFailureAt,cut-1800000);
+ const out=buildWeekly(JSON.parse(JSON.stringify(w)),weeklyPeriod(cut));
+ assert.match(out.text,/Tracking coverage was incomplete/);
+ assert.match(out.text,/Tree Force ’89[\s\S]*Pilot — 100/);
+ assert.doesNotMatch(out.text,/No recorded|Canopy Breaker\n|Most recorded results/);
+ assert.deepEqual(out.incomplete,['force','canopy']);
+});
+test('missing expected sources limit coverage, but previous-week failures do not',()=>{
+ const p=weeklyPeriod(cut);
+ const w={...ledger(),startedAt:p.start-1,health:{force:{at:cut,lastFailureAt:p.start-1},canopy:{at:cut}}};
+ recordResult(w,result());
+ assert.doesNotMatch(buildWeekly(w,p).text,/Tracking coverage was incomplete/);
+ const out=buildWeekly(w,p,{streams:['example::BattleUpdate'],trialsEnabled:true});
+ assert.match(out.text,/Tracking coverage was incomplete/);
+ assert.deepEqual(out.incomplete,['chain:example::BattleUpdate','trials']);
+});
 test('weekly ingestion is independent from individual notification delivery',async()=>{const w=ledger();await collectWeekly({weekly:w,save:()=>{},query,streams:[],fetchFn:async()=>({ok:true,json:async()=>({...page,entries:[result()]})}),now:cut});assert.equal(Object.keys(w.records).length,2);});
 test('missing player identity does not advance archive cursor',async()=>{const w=ledger();await collectWeekly({weekly:w,save:()=>{},query,streams:[],fetchFn:async()=>({ok:true,json:async()=>({...page,entries:[{...result(),playerId:undefined}]})}),now:cut});assert.equal(w.cursors.force,undefined);assert.equal(w.health.force.error,true);});
-test('one weekly report survives restart; no old report on initial setup',async()=>{const state={};let sent=[];const opts={save:()=>{},send:async m=>sent.push(m.text),query,streams:[],fetchFn};await pollWeekly({...opts,state,now:cut-10000});assert.equal(sent.length,1);await pollWeekly({...opts,state,now:cut});assert.equal(sent.length,2);await pollWeekly({...opts,state:JSON.parse(JSON.stringify(state)),now:cut+1000});assert.equal(sent.length,2);assert.match(sent[1],/First report: tracking began/);});
+test('one weekly report survives restart; no old report on initial setup',async()=>{const state={};let sent=[];const opts={save:()=>{},send:async m=>sent.push(m.text),query,streams:[],fetchFn};await pollWeekly({...opts,state,now:cut-10000});assert.equal(sent.length,1);recordResult(state.weeklyArcade,result());await pollWeekly({...opts,state,now:cut});assert.equal(sent.length,2);await pollWeekly({...opts,state:JSON.parse(JSON.stringify(state)),now:cut+1000});assert.equal(sent.length,2);assert.match(sent[1],/First report: tracking began/);});
 test('ambiguous weekly send failure is reserved across restarts',async()=>{const state={weeklyArcade:{...ledger(),activationSent:true}};let sent=0;const opts={save:()=>{},send:async()=>{sent++;throw Error('timeout');},query,streams:[],fetchFn,now:cut};await assert.rejects(pollWeekly({...opts,state}),/timeout/);await pollWeekly({...opts,state:JSON.parse(JSON.stringify(state))});assert.equal(sent,1);assert.equal(state.weeklyArcade.reports['2026-11-08'].status,'uncertain');});
 test('first initialization after Sunday cutoff waits until next week',async()=>{const state={};let sent=0;await pollWeekly({state,save:()=>{},send:async()=>sent++,query,streams:[],fetchFn,now:cut+1000});assert.equal(sent,1);assert.equal(Object.keys(state.weeklyArcade.reports).length,0);});
 
