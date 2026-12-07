@@ -158,6 +158,21 @@ export function startNftreeTelegramNotifier({listTrials}={}) {
         verified = true;
         console.log(`[nftree-alerts] Verified @${me.username}; monitoring collection mint and purchase events`);
       }
+      // One-time correction in the same topic as the original weekly roundup.
+      if (!state.weeklyCorrection20261206 && Date.now() < Date.parse('2026-12-07T07:00:00Z')) {
+        try {
+          state.weeklyCorrection20261206 = {status:'sending',at:Date.now()};
+          save();
+          const delivered = await telegram('sendMessage', {...target,text:"🌳 Tree Arcade roundup correction | Nov. 29–Dec. 6\n\nSunday’s bot roundup didn’t capture the full picture. Two game-result feeds were interrupted, and the post didn’t make clear that its results were incomplete. There was activity in the Tree Arcade that week, including recorded check-ins. The roundup was not a count of all gameplay.\n\nThe reporting issue is fixed. Future updates will distinguish saved results from overall activity, flag incomplete coverage, and feature a game instead of publishing an empty standings list.\n\nThanks for playing. 🌱\nhttps://tree-token.xyz/play/",disable_web_page_preview:true});
+          state.weeklyCorrection20261206 = {status:'sent',at:Date.now(),messageId:delivered.message_id};
+          save();
+          const username = typeof delivered.chat?.username === 'string' && /^[A-Za-z0-9_]+$/.test(delivered.chat.username) ? delivered.chat.username : '';
+          console.log('[weekly-correction-20261206] Delivered message ID ' + delivered.message_id + (username ? ' https://t.me/' + username + '/' + delivered.message_id : ''));
+        } catch {
+          // If Telegram may have accepted the request, never retry on a restart.
+          console.error('[weekly-correction-20261206] Delivery not confirmed; reconcile before retry');
+        }
+      }
       for (const type of STREAMS) {
         try {
         await pollStream(type, state, {
