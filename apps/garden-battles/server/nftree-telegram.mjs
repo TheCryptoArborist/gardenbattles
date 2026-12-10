@@ -1,3 +1,4 @@
+import {createNotificationPollScheduler, SAVED_RESULT_POLL_MS, CHESS_INVITATION_POLL_MS} from './notification-poll-scheduler.mjs';
 import {pollGroveChessInvitations} from './grove-chess-telegram.mjs';
 import {pollDiscovery} from './arcade-discovery.mjs';
 import {pollBadgeUnlocks} from './arcade-badges-telegram.mjs';
@@ -146,6 +147,7 @@ export function startNftreeTelegramNotifier({listTrials}={}) {
       await telegram('sendMessage', {...target, text: message.text, reply_markup: message.reply_markup, disable_web_page_preview: true});
     }
   };
+  const pollWhenDue = createNotificationPollScheduler();
   let running = false;
   let verified = false;
   const poll = async () => {
@@ -174,17 +176,17 @@ export function startNftreeTelegramNotifier({listTrials}={}) {
         });
       } catch (error) { console.error('[nftree-alerts] TradePort recovery:', error instanceof Error ? error.message : 'Retry failed'); }
       try {
-        await pollCanopyCompletions({state, save, send: message => sendGameAlert(message,(method,body)=>telegram(method,{...target,...body}))});
+        await pollWhenDue('canopy', SAVED_RESULT_POLL_MS, () => pollCanopyCompletions({state, save, send: message => sendGameAlert(message,(method,body)=>telegram(method,{...target,...body}))}));
       } catch (error) { console.error('[nftree-alerts] Canopy Breaker:', error instanceof Error ? error.message : 'Poll failed'); }
-      try { await pollGroveChessInvitations({state,save,send:message=>sendGameAlert(message,(method,body)=>telegram(method,{...target,message_thread_id:115319,...body}))}); }
+      try { await pollWhenDue('chess', CHESS_INVITATION_POLL_MS, () => pollGroveChessInvitations({state,save,send:message=>sendGameAlert(message,(method,body)=>telegram(method,{...target,message_thread_id:115319,...body}))})); }
       catch(error){console.error('[nftree-alerts] Grove Chess:',error instanceof Error?error.message:'Poll failed');}
-      try { await pollTreeForceCompletions({state,save,send: message => sendGameAlert(message,(method,body)=>telegram(method,{...target,...body}))}); }
+      try { await pollWhenDue('treeforce', SAVED_RESULT_POLL_MS, () => pollTreeForceCompletions({state,save,send: message => sendGameAlert(message,(method,body)=>telegram(method,{...target,...body}))})); }
       catch(error){console.error('[nftree-alerts] TREE FORCE:',error instanceof Error?error.message:'Poll failed');}
       try { await announceGameArtwork({state,save,telegram:(method,body)=>telegram(method,{...target,...body})}); }
       catch(error){console.error('[nftree-alerts] Game artwork:',error instanceof Error?error.message:'Delivery failed');}
-      try { await pollStreakMilestones({state,save,send:message=>telegram('sendMessage',{...target,text:message.text,reply_markup:message.reply_markup,disable_web_page_preview:true})}); }
+      try { await pollWhenDue('streaks', SAVED_RESULT_POLL_MS, () => pollStreakMilestones({state,save,send:message=>telegram('sendMessage',{...target,text:message.text,reply_markup:message.reply_markup,disable_web_page_preview:true})})); }
       catch(error){console.error('[nftree-alerts] Arcade streaks:',error instanceof Error?error.message:'Poll failed');}
-      try { await pollBadgeUnlocks({state,save,send:message=>telegram('sendMessage',{...target,text:message.text,reply_markup:message.reply_markup,disable_web_page_preview:true})}); }
+      try { await pollWhenDue('badges', SAVED_RESULT_POLL_MS, () => pollBadgeUnlocks({state,save,send:message=>telegram('sendMessage',{...target,text:message.text,reply_markup:message.reply_markup,disable_web_page_preview:true})})); }
       catch(error){console.error('[nftree-alerts] Arcade badges:',error instanceof Error?error.message:'Poll failed');}
       try { await pollDiscovery({state,save,send:message=>sendGameAlert(message,(method,body)=>telegram(method,{...target,...body}))}); }
       catch(error){console.error('[nftree-alerts] Arcade discovery:',error instanceof Error?error.message:'Poll failed');}
