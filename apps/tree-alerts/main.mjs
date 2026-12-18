@@ -221,17 +221,17 @@ async function recoverOnce(){
  if(!db.prepare("SELECT 1 FROM outbox WHERE k LIKE 'tx:%' AND status IN ('uncertain','sending')").get()){put(recoveryKey,{cutoff:0});return;}
  if(String(chatId)!=='-1002213247015'||env.TELEGRAM_MESSAGE_THREAD_ID!=='118592'||env.TELEGRAM_EXPECTED_BOT_USERNAME!=='TreeGatekeeperBot')throw Error('Unexpected recovery destination');
  if(!pools.size)throw Error('Expected held purchase queue missing');
- const snapshot=dir+'/before-recovery-'+Date.now()+'.sqlite';
- db.prepare('VACUUM INTO ?').run(snapshot);
- const check=new DatabaseSync(snapshot,{readOnly:true});
- try{if(check.prepare('PRAGMA quick_check').get().quick_check!=='ok')throw Error('Backup integrity check failed');}finally{check.close();}
  const positions=[];
  for(const {id} of pools.values()){
   const page=await pagePool(id,null,true);
   const cursor=page?.pageInfo?.endCursor;
-  if(!cursor||page.edges.length!==1||page.edges[0].cursor!==cursor)throw Error('Missing recovery cursor for '+id);
+  if(!cursor||page.pageInfo.hasNextPage!==false||page.edges.length!==1||!page.edges[0].cursor)throw Error('Missing recovery cursor for '+id);
   positions.push({id,previous:get('cursor:'+id),cursor});
  }
+ const snapshot=dir+'/before-recovery-'+Date.now()+'.sqlite';
+ db.prepare('VACUUM INTO ?').run(snapshot);
+ const check=new DatabaseSync(snapshot,{readOnly:true});
+ try{if(check.prepare('PRAGMA quick_check').get().quick_check!=='ok')throw Error('Backup integrity check failed');}finally{check.close();}
  const cutoff=Date.now();
  db.exec('BEGIN IMMEDIATE');
  try{
