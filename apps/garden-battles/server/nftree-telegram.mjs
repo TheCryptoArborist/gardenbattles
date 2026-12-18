@@ -133,18 +133,22 @@ export function startNftreeTelegramNotifier({listTrials}={}) {
     return result.result;
   };
   const target = {chat_id: chat, ...(thread ? {message_thread_id: Number(thread)} : {})};
-  const sendNotification = async message => {
+  const arcadeThread = Number(process.env.TELEGRAM_ARCADE_TOPIC_ID);
+  const arcadeTarget = chat === process.env.TELEGRAM_CHAT_ID && Number.isSafeInteger(arcadeThread) && arcadeThread > 0
+    ? {...target, message_thread_id: arcadeThread} : target;
+  const sendArcade = (method, body) => telegram(method, {...body, ...arcadeTarget});
+  const sendNotification = async (message, destination = target) => {
     // Retry transient photo errors without advancing. Do not also send a
     // text alert on a timeout, as Telegram may already have sent the photo.
     if (!message.photo) {
-      await telegram('sendMessage', {...target, text: message.text, reply_markup: message.reply_markup, disable_web_page_preview: true});
+      await telegram('sendMessage', {...destination, text: message.text, reply_markup: message.reply_markup, disable_web_page_preview: true});
       return;
     }
     try {
-      await telegram('sendPhoto', {...target, photo: message.photo, caption: message.text, reply_markup: message.reply_markup});
+      await telegram('sendPhoto', {...destination, photo: message.photo, caption: message.text, reply_markup: message.reply_markup});
     } catch (error) {
       if (!(error instanceof Error) || !/^Telegram sendPhoto:/.test(error.message) || !/photo|image|wrong file|failed to get http url/i.test(error.message)) throw error;
-      await telegram('sendMessage', {...target, text: message.text, reply_markup: message.reply_markup, disable_web_page_preview: true});
+      await telegram('sendMessage', {...destination, text: message.text, reply_markup: message.reply_markup, disable_web_page_preview: true});
     }
   };
   const pollWhenDue = createNotificationPollScheduler();
@@ -166,7 +170,7 @@ export function startNftreeTelegramNotifier({listTrials}={}) {
           save,
           prepare: TRADEPORT_STREAMS.includes(type) ? prepareTradeportEvent : GARDEN_BOT_STREAMS.includes(type) ? prepareGardenBotEvent : undefined,
           deferUnresolved: TRADEPORT_STREAMS.includes(type) ? deferTradeportEvent : undefined,
-          send: sendNotification,
+          send: GARDEN_BOT_STREAMS.includes(type) ? message => sendNotification(message, arcadeTarget) : sendNotification,
         });
         } catch (error) { console.error(`[nftree-alerts] ${type}: ${error instanceof Error ? error.message : 'Poll failed'}`); }
       }
@@ -176,23 +180,23 @@ export function startNftreeTelegramNotifier({listTrials}={}) {
         });
       } catch (error) { console.error('[nftree-alerts] TradePort recovery:', error instanceof Error ? error.message : 'Retry failed'); }
       try {
-        await pollWhenDue('canopy', SAVED_RESULT_POLL_MS, () => pollCanopyCompletions({state, save, send: message => sendGameAlert(message,(method,body)=>telegram(method,{...target,...body}))}));
+        await pollWhenDue('canopy', SAVED_RESULT_POLL_MS, () => pollCanopyCompletions({state, save, send: message => sendGameAlert(message,sendArcade)}));
       } catch (error) { console.error('[nftree-alerts] Canopy Breaker:', error instanceof Error ? error.message : 'Poll failed'); }
-      try { await pollWhenDue('chess', CHESS_INVITATION_POLL_MS, () => pollGroveChessInvitations({state,save,send:message=>sendGameAlert(message,(method,body)=>telegram(method,{...target,message_thread_id:115319,...body}))})); }
+      try { await pollWhenDue('chess', CHESS_INVITATION_POLL_MS, () => pollGroveChessInvitations({state,save,send:message=>sendGameAlert(message,sendArcade)})); }
       catch(error){console.error('[nftree-alerts] Grove Chess:',error instanceof Error?error.message:'Poll failed');}
-      try { await pollWhenDue('treeforce', SAVED_RESULT_POLL_MS, () => pollTreeForceCompletions({state,save,send: message => sendGameAlert(message,(method,body)=>telegram(method,{...target,...body}))})); }
+      try { await pollWhenDue('treeforce', SAVED_RESULT_POLL_MS, () => pollTreeForceCompletions({state,save,send: message => sendGameAlert(message,sendArcade)})); }
       catch(error){console.error('[nftree-alerts] TREE FORCE:',error instanceof Error?error.message:'Poll failed');}
-      try { await announceGameArtwork({state,save,telegram:(method,body)=>telegram(method,{...target,...body})}); }
+      try { await announceGameArtwork({state,save,telegram:sendArcade}); }
       catch(error){console.error('[nftree-alerts] Game artwork:',error instanceof Error?error.message:'Delivery failed');}
       try { await pollWhenDue('streaks', SAVED_RESULT_POLL_MS, () => pollStreakMilestones({state,save,send:message=>telegram('sendMessage',{...target,text:message.text,reply_markup:message.reply_markup,disable_web_page_preview:true})})); }
       catch(error){console.error('[nftree-alerts] Arcade streaks:',error instanceof Error?error.message:'Poll failed');}
       try { await pollWhenDue('badges', SAVED_RESULT_POLL_MS, () => pollBadgeUnlocks({state,save,send:message=>telegram('sendMessage',{...target,text:message.text,reply_markup:message.reply_markup,disable_web_page_preview:true})})); }
       catch(error){console.error('[nftree-alerts] Arcade badges:',error instanceof Error?error.message:'Poll failed');}
-      try { await pollDiscovery({state,save,send:message=>sendGameAlert(message,(method,body)=>telegram(method,{...target,...body}))}); }
+      try { await pollDiscovery({state,save,send:message=>sendGameAlert(message,sendArcade)}); }
       catch(error){console.error('[nftree-alerts] Arcade discovery:',error instanceof Error?error.message:'Poll failed');}
-      try { await pollTrialCompletions({state,save,listTrials,send:message=>sendGameAlert(message,(method,body)=>telegram(method,{...target,...body}))}); }
+      try { await pollTrialCompletions({state,save,listTrials,send:message=>sendGameAlert(message,sendArcade)}); }
       catch(error){console.error('[nftree-alerts] Arborist Trials:',error instanceof Error?error.message:'Poll failed');}
-      try { await pollWeekly({state,save,listTrials,trialsStartedAt:state.trialsStartedAt,query:queryEvents,streams:GARDEN_BOT_STREAMS,send:message=>sendWeeklyAlert(message,(method,body)=>telegram(method,{...target,...body}))}); }
+      try { await pollWeekly({state,save,listTrials,trialsStartedAt:state.trialsStartedAt,query:queryEvents,streams:GARDEN_BOT_STREAMS,send:message=>sendWeeklyAlert(message,sendArcade)}); }
       catch(error){console.error('[weekly-arcade]',error instanceof Error?error.message:'Poll failed');}
       if (!state.suinsActivationSent) {
         const result = await telegram('sendMessage', {...target, text: '🌳 SuiNS names are now enabled across NFTree mint/purchase, TradePort, Garden Bot, PvP queue, and Canopy Breaker alerts. Primary .sui names appear when available; existing wallet, username, or anonymous fallbacks remain in place.'});
@@ -200,7 +204,7 @@ export function startNftreeTelegramNotifier({listTrials}={}) {
         console.log(`[nftree-alerts] SuiNS activation notice delivered; message ID ${result.message_id}`);
       }
       if (!state.gardenBotActivationSent && GARDEN_BOT_STREAMS.every(type => Object.hasOwn(state.cursors, type))) {
-        const result = await telegram('sendMessage', {...target, text: '🌳 Garden Bot match-completion alerts are now active!\n\nNew completed on-chain Garden Bot matches will appear here with the result, player wallet, growth totals, and transaction link. Both player wins and losses are included. Historical matches and free practice runs will not be reposted.'});
+        const result = await telegram('sendMessage', {...arcadeTarget, text: '🌳 Garden Bot match-completion alerts are now active!\n\nNew completed on-chain Garden Bot matches will appear here with the result, player wallet, growth totals, and transaction link. Both player wins and losses are included. Historical matches and free practice runs will not be reposted.'});
         state.gardenBotActivationSent = true;
         save();
         console.log(`[nftree-alerts] Garden Bot activation test delivered; message ID ${result.message_id}`);
