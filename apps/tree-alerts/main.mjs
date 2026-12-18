@@ -106,7 +106,7 @@ const assets=Object.fromEntries(['buy','buyLarge','buyHuge','liquidity','up10','
 async function deliver(key,payload,{force=false}={}){
  if(!enabled&&!force){log('dry_run_alert',{key,kind:payload.graphic,text:payload.text});return;}
  let row=db.prepare('SELECT * FROM outbox WHERE k=?').get(key);
- if(row?.status==='sent')return;
+ if(row?.status==='sent'||row?.status==='archived')return;
  if(row)payload=JSON.parse(row.payload);
  if(row?.status==='sending'||row?.status==='uncertain')throw Error('An alert has uncertain delivery; manual review required');
  if(!row){db.prepare('INSERT INTO outbox(k,payload,status) VALUES(?,?,?)').run(key,JSON.stringify(payload),'pending');row={status:'pending'};}
@@ -148,6 +148,7 @@ async function poolSnapshot(id){
 }
 
 async function processTx(tx){
+ if(historical(tx))return;
  if(db.prepare('SELECT 1 FROM seen WHERE digest=?').get(tx.digest))return;
  await transactionEvents(tx);
  // Load other pools touched by this transaction so routed swaps are counted once.
@@ -214,45 +215,47 @@ async function market(){
  if(step.hit){await deliver('price:'+step.hit+':'+now,{graphic:step.hit===20?'up20':'up10',text:`${step.hit===20?'🚀':'📈'} TREE UP ${step.hit}%\n${alertQuip(step.hit===20?'up20':'up10',now)}\n\n24-hour change: +${pct.toFixed(2)}%\n${marketLines().join('\n')}\nSource: Dexscreener · ${p.dexId}\nReference pool: ${p.pairAddress}\n\nConfirmed across three samples.\nwww.tree-token.xyz`});}
  put('priceMilestones',step.state);
 }
+const recoveryKey='tree-alerts-resume-20261218';
+async function recoverOnce(){
+ if(!enabled || get(recoveryKey)!==null)return;
+ if(!db.prepare("SELECT 1 FROM outbox WHERE k LIKE 'tx:%' AND status IN ('uncertain','sending')").get()){put(recoveryKey,{cutoff:0});return;}
+ if(String(chatId)!=='-1002213247015'||env.TELEGRAM_MESSAGE_THREAD_ID!=='118592'||env.TELEGRAM_EXPECTED_BOT_USERNAME!=='TreeGatekeeperBot')throw Error('Unexpected recovery destination');
+ if(!pools.size)throw Error('Expected held purchase queue missing');
+ const snapshot=dir+'/before-recovery-'+Date.now()+'.sqlite';
+ db.prepare('VACUUM INTO ?').run(snapshot);
+ const check=new DatabaseSync(snapshot,{readOnly:true});
+ try{if(check.prepare('PRAGMA quick_check').get().quick_check!=='ok')throw Error('Backup integrity check failed');}finally{check.close();}
+ const positions=[];
+ for(const {id} of pools.values()){
+  const page=await pagePool(id,null,true);
+  const cursor=page?.pageInfo?.endCursor;
+  if(!cursor||page.edges.length!==1||page.edges[0].cursor!==cursor)throw Error('Missing recovery cursor for '+id);
+  positions.push({id,previous:get('cursor:'+id),cursor});
+ }
+ const cutoff=Date.now();
+ db.exec('BEGIN IMMEDIATE');
+ try{
+  const held=db.prepare("SELECT k,status FROM outbox WHERE k LIKE 'tx:%' AND status IN ('uncertain','sending','pending')").all();
+  db.prepare("UPDATE outbox SET status='archived' WHERE k LIKE 'tx:%' AND status IN ('uncertain','sending','pending')").run();
+  for(const {id,cursor} of positions)put('cursor:'+id,cursor);
+  put(recoveryKey,{cutoff,positions,held,snapshot});
+  db.exec('COMMIT');
+  log('queue_recovered',{cutoff:new Date(cutoff).toISOString(),feeds:positions.length,archived:held.length,backupVerified:true});
+ }catch(e){db.exec('ROLLBACK');throw e;}
+}
+function historical(tx){
+ const record=get(recoveryKey);
+ if(!record)return false;
+ const timestamp=Date.parse(tx.effects.timestamp);
+ if(!Number.isFinite(timestamp)||!Number.isSafeInteger(record.cutoff))throw Error('Missing purchase time or recovery cutoff');
+ return timestamp<=record.cutoff;
+}
 async function main(){
  if(get('startedAt')===null)put('startedAt',new Date().toISOString());
  await discover();await newPools();
- if(env.TELEGRAM_BOT_TOKEN){await verifyTelegram();if(env.SEND_SETUP_TEST==='true')await deliver('setup-test-v1',{graphic:'buy',text:'🌳 TREE ALERTS — SETUP TEST\n\n@TreeGatekeeperBot is connected to this topic.\nPrepared: TREE buys, liquidity deposits, +10% / +20% price milestones, and daily / weekly buy records.\n\nThis is a connection test, not a purchase.\nwww.tree-token.xyz'},{force:true});}
-
-
- if(chatId){
-  for(const [tier,example,index] of [['standard',1,0],['large',purchaseThresholds.large,1],['huge',purchaseThresholds.huge,2]]){
-   const preview=buyPresentation(example,index,purchaseThresholds);
-   await deliver('approved-buy-tier-preview-20261110:'+tier,{
-    graphic:preview.graphic,
-    text:'🧪 TEST — '+preview.heading+'\n'+preview.quip+'\n\nArtwork tier: '+tier+'\nExample purchase value: '+usd(example)+' (demonstration only)\n\nTEST PREVIEW — no actual purchase occurred.\nwww.tree-token.xyz'
-   },{force:true});
-  }
- }
-
- if(env.TEST_NOTIFICATION_BATCH&&chatId){
-  const batch=env.TEST_NOTIFICATION_BATCH;
-  try{await market();}catch(e){log('test_market_warning',{error:e.message});}
-  const fresh=quote&&Date.now()-quote.at<=180000;
-  const amount=fresh&&quote.suiUSD>0?3*quote.suiUSD:null;
-  const treeEstimate=amount&&quote.price>0?amount/quote.price:null;
-  const sample=treeEstimate?compact(treeEstimate)+' TREE':'100,000 TREE (example)';
-  const snapshot=await poolSnapshot(SEEDS[0]);
-  const buyLines=['🧪 TEST — TREE BUY ALERT','Tree-mendous! This wallet just put down roots. 🌱','',
-   '💰 Example spent: 3 SUI'+(amount?' (~'+usd(amount)+')':''),
-   '🌳 Example received: '+sample+(amount?' (~'+usd(amount)+')':''),
-   'Exchange example: SuiDex V2','',...marketLines(),'',snapshot||'Pool snapshot unavailable',
-   'Current pool snapshot; USD values estimated.','',growthBar(amount)||'🌳 Example purchase',
-   'Buyer: demonstration only','','TEST DATA — no actual purchase occurred.','www.tree-token.xyz'];
-  await deliver('manual-test:'+batch+':buy',{graphic:'buy',text:buyLines.join('\n')},{force:true});
-  const lpLines=['🧪 TEST — LIQUIDITY ADDED','Now that’s what we call liquid roots. 💧','',
-   'Example deposit: '+sample+' + 3 SUI','Exchange example: SuiDex V2','',...marketLines(),'',snapshot||'Pool snapshot unavailable',
-   'Current pool snapshot; USD values estimated.','','Provider: demonstration only',
-   'TEST DATA — no actual deposit occurred.','www.tree-token.xyz'];
-  await deliver('manual-test:'+batch+':liquidity',{graphic:'liquidity',text:lpLines.join('\n')},{force:true});
- }
-
+ if(env.TELEGRAM_BOT_TOKEN)await verifyTelegram();
  if(enabled&&!chatId)throw Error('Live mode needs verified Telegram settings');
+ await recoverOnce();
  try{await market();}catch(e){log('price_warning',{error:e.message});}await poll();health.ready=true;health.lastError=null;log('watcher_ready',{mode:health.mode,pools:pools.size,startedAt:get('startedAt')});
  let cycle=0;while(true){await sleep(30000);try{await newPools();if(cycle%20===0)await discover();if(cycle%2===0)try{await market();}catch(e){log('price_warning',{error:e.message});}await poll();health.ready=true;health.lastError=null;cycle++;}catch(e){health.ready=false;health.lastError=e.message;log('watcher_error',{error:e.message});}}
 }
