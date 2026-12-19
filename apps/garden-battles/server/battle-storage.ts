@@ -976,3 +976,32 @@ export function getArboristTrialCompletions(cursor: {at: number; key: string}, l
   if (!Number.isSafeInteger(cursor.at) || cursor.at < 0 || typeof cursor.key !== "string") throw new Error("Invalid trial completion cursor");
   return trialCompletionsStmt.all(cursor.at, cursor.key, Math.max(1, Math.min(100, limit))) as ArboristTrialResultRow[];
 }
+
+// Store a receipt for every Telegram route, including the topic. The aggregate
+// queue record remains compatible with alerts written by earlier deployments.
+db.exec(`CREATE TABLE IF NOT EXISTS pvp_delivery (
+ entry TEXT NOT NULL, queue TEXT NOT NULL, route TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ retry_at INTEGER DEFAULT 0, message_id TEXT, closed INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(entry,route)
+);
+CREATE INDEX IF NOT EXISTS pvp_delivery_open ON pvp_delivery(queue,closed);`);
+type Delivery = {route:string; attempts:number; retry_at:number|null; message_id:string|null; entry:string};
+export const pvpDelivery = {
+ list(entry:string){return db.prepare("SELECT * FROM pvp_delivery WHERE entry=?").all(entry) as Delivery[]},
+ seed:db.transaction((entry:string,queue:string,keys:string[])=>{
+  const insert=db.prepare("INSERT OR IGNORE INTO pvp_delivery(entry,queue,route) VALUES(?,?,?)");
+  for(const key of keys)insert.run(entry,queue,key);
+ }),
+ claim(entry:string,route:string){
+  return db.prepare("UPDATE pvp_delivery SET retry_at=NULL,attempts=attempts+1 WHERE entry=? AND route=? AND closed=0 AND attempts<3 AND retry_at<=? AND message_id IS NULL").run(entry,route,Date.now()).changes===1;
+ },
+ record(entry:string,route:string,id:string|null,retry:number|null){
+  db.prepare("UPDATE pvp_delivery SET message_id=?,retry_at=? WHERE entry=? AND route=?").run(id,retry,entry,route);
+ },
+ expired(queue:string,current:string){
+  return db.prepare("SELECT * FROM pvp_delivery WHERE queue=? AND entry<>? AND closed=0 AND message_id IS NOT NULL AND COALESCE(retry_at,0)<=? LIMIT 12").all(queue,current,Date.now()) as Delivery[];
+ },
+ close(entry:string,route:string,done:boolean){
+  db.prepare("UPDATE pvp_delivery SET closed=?,retry_at=? WHERE entry=? AND route=?").run(done?1:0,Date.now()+3600000,entry,route);
+ }
+};

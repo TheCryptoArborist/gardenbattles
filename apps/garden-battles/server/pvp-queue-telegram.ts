@@ -1,5 +1,7 @@
+import {pvpUrl,deliveryKey,pendingRoutes,receiptLabel} from "./pvp-delivery.mjs";
 import { resolveSuiName } from './suins-names.mjs';
 import {
+  pvpDelivery,
   getActivePvpQueueTelegramAlert,
   getPvpQueueTelegramAlertByKey,
   resolveActivePvpQueueTelegramAlerts,
@@ -171,8 +173,10 @@ function escapeHtml(value: string): string {
 }
 
 function readMoveOptionVec(value: any): any[] {
+  if (Array.isArray(value)) return value;
   const vec =
     value?.fields?.vec ??
+    value?.value?.vec ??
     value?.vec ??
     value?.fields?.value?.fields?.vec ??
     value?.value?.fields?.vec;
@@ -332,7 +336,30 @@ export function parsePendingQueueEntry(
   };
 }
 
+// Read only. getChat cannot prove the bot can write to a particular forum topic.
+async function inspectDestinations(token:string,destinations:TelegramDestination[]){
+ for(const d of destinations){
+  try {
+   const res=await fetch('https://api.telegram.org/bot'+token+'/getChat',{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:d.chatId}),signal:AbortSignal.timeout(7000)});
+   const data=await res.json() as any;
+   if(!data.ok)throw Error();
+   const label=receiptLabel(data.result,d.messageThreadId);
+   console.info('[telegram] PvP route lookup',label,label==='cryptoarborist/115319'&&!data.result.is_forum?'forum unavailable':'resolved');
+  }catch{console.warn('[telegram] PvP route lookup unavailable')}
+ }
+}
 class FetchTelegramClient implements TelegramClient {
+  async closePhoto(botToken:string,route:string,id:string){
+    try{
+      const [chat_id]=JSON.parse(route);
+      const r=await fetch('https://api.telegram.org/bot'+botToken+'/editMessageCaption',{
+       method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(7000),
+       body:JSON.stringify({chat_id,message_id:Number(id),caption:'Garden Battles • This invitation has closed. Check current availability at https://nftree.net/battle/pvp',reply_markup:{inline_keyboard:[]}})});
+      const data=await r.json() as any;
+      return data.ok===true || /message is not modified|message to edit not found/i.test(data.description||'');
+    }catch{return false}
+  }
   async sendMessage(input: {
     botToken: string;
     chatId: string;
@@ -356,14 +383,16 @@ class FetchTelegramClient implements TelegramClient {
         },
       );
 
-      if (!response.ok) {
-        const body = await response.text().catch(() => "");
-        throw new Error(`Telegram ${method} failed: ${response.status} ${body}`);
+      const json = await response.json().catch(() => null) as any;
+      if(!response.ok||!json?.ok||!json.result?.message_id){
+        // Explicit rejection may be retried. Ambiguous transport failures must
+        // not be retried automatically because Telegram has no idempotency key.
+        const retry=json?.ok===false?Math.max(60,Number(json.parameters?.retry_after)||0):null;
+        throw Object.assign(Error('Telegram rejected or did not confirm alert'),{retry});
       }
-
-      const json = await response.json().catch(() => null);
-      const messageId = json?.result?.message_id;
-      return { messageId: messageId == null ? null : String(messageId) };
+      const label=receiptLabel(json.result.chat,json.result.message_thread_id);
+      console.info('[telegram] PvP delivery confirmed',label);
+      return {messageId:String(json.result.message_id)};
     } finally {
       clearTimeout(timeout);
     }
@@ -506,6 +535,7 @@ export function createPvpQueueTelegramPoller(options: {
   telegramClient: TelegramClient;
   store: QueueAlertStore;
 }) {
+  const ledger=options.store===sqliteQueueAlertStore?pvpDelivery:null;
   let pollInFlight = false;
   const queues =
     options.queues && options.queues.length > 0
@@ -545,71 +575,99 @@ export function createPvpQueueTelegramPoller(options: {
     try {
       let lastResult: QueuePollResult = { status: "empty", reason: "queue_empty" };
       for (const queue of queues) {
-        const object = await getQueueObjectWithTimeout(
-          options.suiClient,
-          queue.queueId,
-        );
-        const pending = parsePendingQueueEntry(object, queue);
+        try {
+          const object = await getQueueObjectWithTimeout(
+            options.suiClient,
+            queue.queueId,
+          );
+          const pending = parsePendingQueueEntry(object, queue);
 
-        if (!pending) {
-          options.store.resolveActive(queue.queueId);
-          continue;
-        }
+          if (ledger && !pending) {
+            // Resolve only when the chain returned an explicit empty Move option.
+            const w = object?.data?.content?.fields?.waiting;
+            const vec = w?.fields?.vec ?? w?.vec ?? w?.fields?.value?.fields?.vec ??
+              w?.value?.fields?.vec ?? w?.value?.vec ?? w;
+            if (w !== null && !(Array.isArray(vec) && vec.length === 0)) {
+              throw Error("Incomplete queue response");
+            }
+          }
+          if(ledger && options.telegramClient instanceof FetchTelegramClient){
+            const client=options.telegramClient;
+            for(const old of ledger.expired(queue.queueId,pending?.queueEntryKey??'')){
+              const done=await client.closePhoto(options.botToken,old.route,old.message_id!);
+              ledger.close(old.entry,old.route,done);
+            }
+          }
+          if (!pending) {
+            options.store.resolveActive(queue.queueId);
+            continue;
+          }
 
-        const active = options.store.getActive(queue.queueId);
-        if (active && active.queue_entry_key !== pending.queueEntryKey) {
-          options.store.resolve(active.queue_entry_key);
-        }
+          const active = options.store.getActive(queue.queueId);
+          if (active && active.queue_entry_key !== pending.queueEntryKey) {
+            options.store.resolve(active.queue_entry_key);
+          }
 
-        const existing = options.store.getByKey(pending.queueEntryKey);
-        if (existing?.notified_at) {
+          const existing = options.store.getByKey(pending.queueEntryKey);
+          const routes:TelegramDestination[]=pendingRoutes(getDestinations(),ledger?.list(pending.queueEntryKey)??[],!!existing?.notified_at,Date.now());
+          if (!routes.length) {
+            lastResult = {
+              status: "skipped",
+              reason: "already_notified",
+              entryKey: pending.queueEntryKey,
+            };
+            continue;
+          }
+
+          const link=pvpUrl(pending,options.battleUrl);
+          const text = buildQueueMessage(pending,link,await options.resolvePlayerName?.(pending.player));
+          const replyMarkup=buildQueueReplyMarkup(link);
+          const key=pending.queueEntryKey;
+          ledger?.seed(key,queue.queueId,routes.map(deliveryKey));
+          const telegramResults=await Promise.allSettled(routes.map(async destination=>{
+            const route=deliveryKey(destination);
+            if(ledger&&!ledger.claim(key,route))throw Error("Already in progress");
+            try{
+              const sent=await options.telegramClient.sendMessage({
+                botToken:options.botToken,chatId:destination.chatId,messageThreadId:destination.messageThreadId,
+                replyMarkup,photo:PVP_QUEUE_ALERT_PHOTO,text});
+              ledger?.record(key,route,sent.messageId,null);
+              return sent;
+            }catch(error){
+              const retry=(error as {retry?:number})?.retry;
+              ledger?.record(key,route,null,retry?Date.now()+retry*1000:null);
+              throw Error(retry?'Telegram delivery rejected':'Telegram delivery uncertain');
+            }
+          }));
+          const delivered = telegramResults.filter(
+            (result): result is PromiseFulfilledResult<{ messageId: string | null }> =>
+              result.status === "fulfilled",
+          );
+          const failures = telegramResults.filter(
+            (result): result is PromiseRejectedResult => result.status === "rejected",
+          );
+          failures.forEach((failure) =>
+            console.warn("[telegram] Matchup alert destination failed", failure.reason),
+          );
+          if (delivered.length === 0) {
+            throw new Error("Telegram alert failed for every configured destination");
+          }
+
+          options.store.markNotified({
+            entry: pending,
+            telegramMessageId: delivered[0]?.value.messageId ?? null,
+            notifiedAt: Date.now(),
+          });
+
           lastResult = {
-            status: "skipped",
-            reason: "already_notified",
+            status: "notified",
             entryKey: pending.queueEntryKey,
           };
-          continue;
+        } catch (error) {
+          if (!ledger) throw error;
+          console.warn("[telegram] PvP queue poll failed", queue.displayLabel);
+          lastResult = {status:"error",reason:"Queue read or notification failed"};
         }
-
-        const text = buildQueueMessage(pending, options.battleUrl, await options.resolvePlayerName?.(pending.player));
-        const replyMarkup = buildQueueReplyMarkup(options.battleUrl);
-        const telegramResults = await Promise.allSettled(
-          getDestinations().map((destination) =>
-            options.telegramClient.sendMessage({
-              botToken: options.botToken,
-              chatId: destination.chatId,
-              messageThreadId: destination.messageThreadId,
-              replyMarkup,
-              photo: PVP_QUEUE_ALERT_PHOTO,
-              text,
-            }),
-          ),
-        );
-
-        const delivered = telegramResults.filter(
-          (result): result is PromiseFulfilledResult<{ messageId: string | null }> =>
-            result.status === "fulfilled",
-        );
-        const failures = telegramResults.filter(
-          (result): result is PromiseRejectedResult => result.status === "rejected",
-        );
-        failures.forEach((failure) =>
-          console.warn("[telegram] Matchup alert destination failed", failure.reason),
-        );
-        if (delivered.length === 0) {
-          throw new Error("Telegram alert failed for every configured destination");
-        }
-
-        options.store.markNotified({
-          entry: pending,
-          telegramMessageId: delivered[0]?.value.messageId ?? null,
-          notifiedAt: Date.now(),
-        });
-
-        lastResult = {
-          status: "notified",
-          entryKey: pending.queueEntryKey,
-        };
       }
 
       return lastResult;
@@ -731,6 +789,7 @@ export function startPvpQueueTelegramNotifier(
   console.log(
     `[telegram] PvP queue notifier enabled; polling ${queues.length} queue(s) for ${1 + additionalDestinations.length} destination(s) every ${pollIntervalMs}ms`,
   );
+  if(!options.telegramClient)void inspectDestinations(botToken,[{chatId,messageThreadId},...additionalDestinations]);
   void poller.pollOnce();
   const interval = setInterval(() => {
     void poller.pollOnce();
