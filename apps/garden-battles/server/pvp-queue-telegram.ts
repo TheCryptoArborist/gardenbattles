@@ -355,7 +355,7 @@ class FetchTelegramClient implements TelegramClient {
       const [chat_id]=JSON.parse(route);
       const r=await fetch('https://api.telegram.org/bot'+botToken+'/editMessageCaption',{
        method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(7000),
-       body:JSON.stringify({chat_id,message_id:Number(id),caption:'Garden Battles • This invitation has closed. Check current availability at https://nftree.net/battle/pvp',reply_markup:{inline_keyboard:[]}})});
+       body:JSON.stringify({chat_id,message_id:Number(id),caption:'Garden Battles • This invitation has closed. Check current availability at https://nftree.net/battle/pvp\n\nWant to try it free first? No wallet needed. https://nftree.net/battle/',reply_markup:{inline_keyboard:[]}})});
       const data=await r.json() as any;
       return data.ok===true || /message is not modified|message to edit not found/i.test(data.description||'');
     }catch{return false}
@@ -464,6 +464,8 @@ function buildQueueMessage(entry: PendingQueueEntry, battleUrl: string, playerNa
     "Winner receives: <b>5 SUI</b>",
     "",
     `Join the battle: ${escapeHtml(battleUrl)}`,
+    "",
+    "Want to try it free first? No wallet needed. https://nftree.net/battle/",
   ].join("\n");
 }
 
@@ -630,7 +632,7 @@ export function createPvpQueueTelegramPoller(options: {
             try{
               const sent=await options.telegramClient.sendMessage({
                 botToken:options.botToken,chatId:destination.chatId,messageThreadId:destination.messageThreadId,
-                replyMarkup,photo:PVP_QUEUE_ALERT_PHOTO,text});
+                replyMarkup,photo:link.startsWith("https://nftree.net/battle/pvp?invite=") ? "https://nftree.net/battle/assets/arena/challenge.jpg" : PVP_QUEUE_ALERT_PHOTO,text});
               ledger?.record(key,route,sent.messageId,null);
               return sent;
             }catch(error){
