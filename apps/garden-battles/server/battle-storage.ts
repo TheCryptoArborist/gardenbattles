@@ -1,3 +1,4 @@
+import {makePoller} from "./pvp-announcements.mjs";
 import {TRIAL_COMPLETIONS_SQL} from "./arborist-trials-telegram.mjs";
 import Database from "better-sqlite3";
 import { mkdirSync } from "fs";
@@ -1005,3 +1006,7 @@ export const pvpDelivery = {
   db.prepare("UPDATE pvp_delivery SET closed=?,retry_at=? WHERE entry=? AND route=?").run(done?1:0,Date.now()+3600000,entry,route);
  }
 };
+
+export function createBattleAnnouncements(options:Omit<Parameters<typeof makePoller>[0],"db">){
+  return makePoller({...options,db});
+}

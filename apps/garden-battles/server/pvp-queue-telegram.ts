@@ -1,6 +1,8 @@
+import {eventSource} from "./pvp-announcements.mjs";
 import {pvpUrl,deliveryKey,pendingRoutes,receiptLabel} from "./pvp-delivery.mjs";
 import { resolveSuiName } from './suins-names.mjs';
 import {
+  createBattleAnnouncements,
   pvpDelivery,
   getActivePvpQueueTelegramAlert,
   getPvpQueueTelegramAlertByKey,
@@ -338,6 +340,7 @@ export function parsePendingQueueEntry(
 
 // Read only. getChat cannot prove the bot can write to a particular forum topic.
 async function inspectDestinations(token:string,destinations:TelegramDestination[]){
+ const verified=new Map<string,TelegramDestination & {label:string}>();
  for(const d of destinations){
   try {
    const res=await fetch('https://api.telegram.org/bot'+token+'/getChat',{
@@ -345,9 +348,13 @@ async function inspectDestinations(token:string,destinations:TelegramDestination
    const data=await res.json() as any;
    if(!data.ok)throw Error();
    const label=receiptLabel(data.result,d.messageThreadId);
+   if(label==='thickquidity'||(label==='cryptoarborist/115319'&&data.result.is_forum)){
+     verified.set(label,{...d,chatId:String(data.result.id),label});
+   }
    console.info('[telegram] PvP route lookup',label,label==='cryptoarborist/115319'&&!data.result.is_forum?'forum unavailable':'resolved');
   }catch{console.warn('[telegram] PvP route lookup unavailable')}
  }
+ return [...verified.values()];
 }
 class FetchTelegramClient implements TelegramClient {
   async closePhoto(botToken:string,route:string,id:string){
@@ -791,11 +798,40 @@ export function startPvpQueueTelegramNotifier(
   console.log(
     `[telegram] PvP queue notifier enabled; polling ${queues.length} queue(s) for ${1 + additionalDestinations.length} destination(s) every ${pollIntervalMs}ms`,
   );
-  if(!options.telegramClient)void inspectDestinations(botToken,[{chatId,messageThreadId},...additionalDestinations]);
-  void poller.pollOnce();
-  const interval = setInterval(() => {
+  const official = [{chatId,messageThreadId},...additionalDestinations];
+  const v3 = queues.filter(q=>q.queueType==="v3");
+  const routes: Array<TelegramDestination & {label:string}> = [];
+  let inspecting=false, nextLookup=0, stopped=false;
+  let announce: (()=>Promise<void>) | undefined;
+  if(!options.telegramClient && !options.suiClient && !options.store && v3.length){
+    const client=new FetchTelegramClient();
+    const endpoint=options.suiGraphqlUrl ?? process.env.SUI_GRAPHQL_URL;
+    try {
+      announce=createBattleAnnouncements({
+        ...eventSource(endpoint), queues:v3, routes, resolve:resolveSuiName,
+        getObject:({id})=>readSuiObjectViaGraphQL(id,{endpoint}),
+        send:payload=>client.sendMessage({...payload,botToken})
+      });
+    }catch{console.warn("[telegram] Battle announcement storage unavailable")}
+  }
+  async function pollAnnouncements(){
+    if(!announce||inspecting||stopped)return;
+    if(Date.now()>=nextLookup){
+      inspecting=true;
+      try{
+        const verified=await inspectDestinations(botToken,official);
+        routes.splice(0,routes.length,...verified);
+        nextLookup=Date.now()+(routes.length===2?3600000:60000);
+      }finally{inspecting=false}
+    }
+    if(routes.length&&!stopped)await announce();
+  }
+  function tick(){
     void poller.pollOnce();
-  }, pollIntervalMs);
+    void pollAnnouncements().catch(()=>console.warn("[telegram] Battle announcements unavailable"));
+  }
+  tick();
+  const interval=setInterval(tick,pollIntervalMs);
   const selfServiceEnabled =
     options.selfServiceEnabled ?? options.telegramClient === undefined;
   const stopSelfService = selfServiceEnabled
@@ -808,6 +844,7 @@ export function startPvpQueueTelegramNotifier(
     : null;
 
   stopSingletonNotifier = () => {
+    stopped=true;
     clearInterval(interval);
     stopSelfService?.();
     stopSingletonNotifier = null;
