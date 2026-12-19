@@ -1,3 +1,4 @@
+import {pollGrove} from './grove-alerts.mjs'
 import {createNotificationPollScheduler, SAVED_RESULT_POLL_MS, CHESS_INVITATION_POLL_MS} from './notification-poll-scheduler.mjs';
 import {pollGroveChessInvitations} from './grove-chess-telegram.mjs';
 import {pollDiscovery} from './arcade-discovery.mjs';
@@ -182,6 +183,8 @@ export function startNftreeTelegramNotifier({listTrials}={}) {
       try {
         await pollWhenDue('canopy', SAVED_RESULT_POLL_MS, () => pollCanopyCompletions({state, save, send: message => sendGameAlert(message,sendArcade)}));
       } catch (error) { console.error('[nftree-alerts] Canopy Breaker:', error instanceof Error ? error.message : 'Poll failed'); }
+      try { await pollWhenDue('christmas26',60000,()=>pollGrove({state,save,send:sendArcade,target:arcadeTarget})); }
+      catch { console.error('[nftree-alerts] Holiday update unavailable'); }
       try { await pollWhenDue('chess', CHESS_INVITATION_POLL_MS, () => pollGroveChessInvitations({state,save,send:message=>sendGameAlert(message,sendArcade)})); }
       catch(error){console.error('[nftree-alerts] Grove Chess:',error instanceof Error?error.message:'Poll failed');}
       try { await pollWhenDue('treeforce', SAVED_RESULT_POLL_MS, () => pollTreeForceCompletions({state,save,send: message => sendGameAlert(message,sendArcade)})); }
